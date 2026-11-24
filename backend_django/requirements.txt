@@ -1,0 +1,13 @@
+Django>=5.1,<6.0
+djangorestframework>=3.15,<4.0
+djangorestframework-simplejwt>=5.5,<6.0
+django-cors-headers>=4.4,<5.0
+httpx>=0.27,<1.0
+google-auth[requests]>=2.43,<3.0
+pydantic>=2.0,<3.0
+psycopg[binary]>=3.2,<4.0
+pytest>=8.0,<10.0
+pypdf>=6.4,<7.0
+python-docx>=1.2,<2.0
+django-storages[azure]>=1.14.6,<2.0
+
