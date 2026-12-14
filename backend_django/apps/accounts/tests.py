@@ -66,6 +66,23 @@ class AuthenticationApiTests(TestCase):
         )
         self.assertEqual(response.status_code, 403)
 
+    def test_csrf_endpoint_returns_masked_token_for_cross_site_clients(self):
+        response = self.client.get("/api/auth/csrf/")
+        self.assertEqual(response.status_code, 200)
+        token = response.data["csrfToken"]
+        self.assertTrue(token)
+
+        # A cross-site browser cannot read the API host's cookie from
+        # JavaScript, so the masked token from the response body must validate
+        # against the cookie set by the same request.
+        registration = self.client.post(
+            "/api/auth/register/",
+            {"email": "crosssite@example.com", "password": "SafePassword!902"},
+            format="json",
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(registration.status_code, 201)
+
     def test_login_returns_access_token_and_httponly_refresh_cookie(self):
         user = User.objects.create_user("candidate@example.com", "SafePassword!902")
         response = self.login(self.client, user.email, "SafePassword!902")
