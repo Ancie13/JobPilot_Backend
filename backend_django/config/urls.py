@@ -10,6 +10,7 @@ urlpatterns = [
     path("api/profile/", include("apps.profiles.urls")),
     path("api/resumes/", include("apps.resumes.urls")),
     path("api/applications/", include("apps.applications.urls")),
+    path("api/applications/", include("apps.applications.automation_urls")),
     path("api/ai/", include("apps.ai.urls")),
     path("api/matching/", include("apps.matching.urls")),
 ]

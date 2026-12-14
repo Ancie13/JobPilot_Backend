@@ -2,6 +2,9 @@ from django.urls import path
 
 from apps.resumes.views import (
     ResumeApplySuggestionsView,
+    ResumeGenerationCreateView,
+    GeneratedResumeListView,
+    GeneratedResumeDetailView,
     ResumeDetailView,
     ResumeDownloadView,
     ResumeListCreateView,
@@ -12,6 +15,9 @@ from apps.resumes.views import (
 
 
 urlpatterns = [
+    path("generate/", ResumeGenerationCreateView.as_view(), name="resume-generate"),
+    path("generated/", GeneratedResumeListView.as_view(), name="generated-resume-list"),
+    path("generated/<int:pk>/", GeneratedResumeDetailView.as_view(), name="generated-resume-detail"),
     path("", ResumeListCreateView.as_view(), name="resume-list-create"),
     path("<int:pk>/", ResumeDetailView.as_view(), name="resume-detail"),
     path("<int:pk>/parsed/", ResumeParsedDataView.as_view(), name="resume-parsed"),

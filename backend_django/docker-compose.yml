@@ -1,0 +1,52 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${DB_NAME:-jobpilot}
+      POSTGRES_USER: ${DB_USER:-jobpilot}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-jobpilot-local-only}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-jobpilot} -d ${DB_NAME:-jobpilot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  web:
+    build: .
+    env_file:
+      - .env
+    environment:
+      DJANGO_DEBUG: "0"
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-docker-compose-local-only-secret-change-me}
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,web
+      JWT_REFRESH_COOKIE_SECURE: "0"
+      CSRF_COOKIE_SECURE: "0"
+      SESSION_COOKIE_SECURE: "0"
+      DB_ENGINE: postgresql
+      DB_NAME: ${DB_NAME:-jobpilot}
+      DB_USER: ${DB_USER:-jobpilot}
+      DB_PASSWORD: ${DB_PASSWORD:-jobpilot-local-only}
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_SSLMODE: disable
+      RESUME_STORAGE_BACKEND: local
+      RESUME_LOCAL_ROOT: /app/private_media
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    volumes:
+      - resume_data:/app/private_media
+
+volumes:
+  postgres_data:
+  resume_data:

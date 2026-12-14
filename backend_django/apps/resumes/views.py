@@ -8,6 +8,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.resumes.models import Resume
+from apps.resumes.models import GeneratedResume
 from apps.resumes.serializers import (
     ApplySuggestionsSerializer,
     ResumeDetailSerializer,
@@ -17,6 +18,13 @@ from apps.resumes.serializers import (
 )
 from apps.resumes.integrations.profiles import apply_resume_suggestions
 from apps.resumes.services import parse_resume
+from apps.resumes.generation import generate_resume, ResumeGenerationOutputError
+from apps.resumes.generation_serializers import (
+    GeneratedResumeSerializer,
+    GeneratedResumeUpdateSerializer,
+    ResumeGenerationRequestSerializer,
+)
+from apps.ai.providers.base import AIProviderError
 
 
 class ResumeListCreateView(APIView):
@@ -140,3 +148,78 @@ class ResumeApplySuggestionsView(APIView):
             fields=serializer.validated_data["fields"],
         )
         return Response(result)
+
+
+class ResumeGenerationCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        serializer = ResumeGenerationRequestSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        values = serializer.validated_data
+        try:
+            generated = generate_resume(
+                user=request.user,
+                source_resume=values["_source_resume"],
+                target_job=values["_target_job"],
+                target_position=values["target_position"],
+                job_description=values["job_description"],
+                additional_instructions=values["additional_instructions"],
+            )
+        except AIProviderError as exc:
+            response = Response(
+                {"error": {"code": exc.code, "detail": exc.message}},
+                status=exc.status_code,
+            )
+            if exc.retry_after:
+                response["Retry-After"] = exc.retry_after
+            return response
+        except ResumeGenerationOutputError:
+            return Response(
+                {"detail": "The AI provider did not return a valid structured resume. No version was saved."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(GeneratedResumeSerializer(generated).data, status=status.HTTP_201_CREATED)
+
+
+class GeneratedResumeListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        resumes = GeneratedResume.objects.filter(user=request.user).select_related(
+            "source_resume", "target_job"
+        )
+        return Response(GeneratedResumeSerializer(resumes, many=True).data)
+
+
+class GeneratedResumeDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get_object(self, request, pk):
+        return get_object_or_404(
+            GeneratedResume.objects.select_related("source_resume", "target_job"),
+            pk=pk,
+            user=request.user,
+        )
+
+    def get(self, request, pk):
+        return Response(GeneratedResumeSerializer(self.get_object(request, pk)).data)
+
+    def patch(self, request, pk):
+        generated = self.get_object(request, pk)
+        serializer = GeneratedResumeUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        for field, value in serializer.validated_data.items():
+            setattr(generated, field, value)
+        if serializer.validated_data:
+            generated.save(update_fields=(*serializer.validated_data.keys(), "updated_at"))
+        return Response(GeneratedResumeSerializer(generated).data)
+
+    def delete(self, request, pk):
+        generated = self.get_object(request, pk)
+        generated.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)

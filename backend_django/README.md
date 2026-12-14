@@ -1,6 +1,6 @@
 # JobPilot Django backend
 
-This is the separate Django + Django REST Framework migration target. The existing FastAPI backend remains in `../backend` while the migration is reviewed.
+This is the Django + Django REST Framework backend. It supports SQLite for local development and PostgreSQL for container/production deployment.
 
 ## Local setup (PowerShell)
 
@@ -15,7 +15,37 @@ python manage.py runserver
 
 Django loads `.env` from the backend project root (the same directory as `manage.py`) during settings initialization. Existing process environment variables take precedence over values in `.env`. For a fresh checkout, create `.env` once with `if (-not (Test-Path .env)) { Copy-Item .env.example .env }`, then edit it before starting Django. The defaults use SQLite and a development-only secret; set `DJANGO_SECRET_KEY` before using this outside local development. To use PostgreSQL, set `DB_ENGINE=postgresql` and the `DB_*` values shown in `.env.example`.
 
-Run the Django tests with `python manage.py test`. To rerun the retained FastAPI tests, change to `../backend` and run `..\.venv\Scripts\python.exe -m pytest -q`.
+Run the Django tests with `python manage.py test`.
+
+## PostgreSQL with Docker Compose
+
+Docker Compose starts PostgreSQL and the Gunicorn application. Create `.env` from `.env.example` as described above, then run:
+
+```powershell
+docker compose up --build -d
+docker compose exec web python manage.py migrate
+Invoke-WebRequest http://localhost:8000/health
+```
+
+Compose overrides the database host to `db`, selects PostgreSQL, and stores database and local test uploads in named volumes. Migrations are deliberately **not** run when the container starts; apply them explicitly with the command above. To stop the services while preserving database/uploads, run `docker compose down`. To also delete local test data, run `docker compose down -v`.
+
+For PostgreSQL on the host instead of Compose, set `DB_ENGINE=postgresql`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, and optionally `DB_SSLMODE` and `DB_CONN_MAX_AGE`. SQLite remains the default and existing `db.sqlite3` data is not changed by selecting another engine. Psycopg 3 is installed from `requirements.txt`.
+
+## Container deployment preparation (Azure Container Apps)
+
+The root `Dockerfile` builds static assets and runs Gunicorn as a non-root user on port 8000. Static assets are served by WhiteNoise. It does not run migrations. `.dockerignore` excludes `.env`, SQLite data, and local uploaded resumes. For a local image smoke test without Compose, set a non-development `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, database settings, and run `docker build -t jobpilot-backend .` followed by `docker run --rm -p 8000:8000 --env-file .env jobpilot-backend` (the `.env` must use PostgreSQL settings reachable from the container).
+
+Set `DJANGO_DEBUG=0`, a unique high-entropy `DJANGO_SECRET_KEY`, and `DJANGO_ALLOWED_HOSTS` to the Container App hostname. Configure `CORS_ALLOWED_ORIGINS` and `CSRF_TRUSTED_ORIGINS` with the exact HTTPS frontend origin(s); production defaults are empty rather than allowing localhost. Cookies become Secure when debug is off. For dependable browser refresh/CSRF cookies, use a custom frontend and API hostname under the same registrable domain (such as `jobs.example.com` and `api.example.com`), set `CSRF_COOKIE_DOMAIN=.example.com`, and keep the refresh cookie HttpOnly. If the frontend and API are cross-site, set both cookie SameSite values to `None` and Secure; browsers may still block third-party cookies, so verify login/refresh in target browsers. Django trusts Azure's `X-Forwarded-Proto: https` header; terminate TLS at the Container Apps ingress. `DJANGO_SECURE_SSL_REDIRECT` defaults off to keep internal HTTP health probes usable, and can be enabled after confirming forwarded-protocol behavior. Set HSTS variables only after the HTTPS domain is stable. Do not use wildcard hosts/origins or development secrets in Azure.
+
+Production PostgreSQL should use Azure Database for PostgreSQL Flexible Server and `DB_SSLMODE=require`. Supply database credentials and Django/JWT signing secrets through Container Apps secrets or managed secret references, never image build arguments or source control. `AI_DEFAULT_PROVIDER=groq` and `GROQ_API_KEY` allow production Groq calls without a local Ollama service; Ollama is only contacted for accounts routed to Ollama. If any account is configured for Ollama, the configured `OLLAMA_BASE_URL` must be reachable from the container. Provider routing and consent remain backend-controlled.
+
+The public `GET /health` endpoint returns only `{"status":"ok"}` and does not check database state or expose configuration. It is suitable for an application liveness probe. For readiness, configure an Azure TCP probe on port 8000 or add database-aware readiness only if deployment operations require it; current endpoint semantics intentionally remain lightweight.
+
+### Resume file persistence
+
+With `RESUME_STORAGE_BACKEND=local`, uploaded resumes are stored under `private_media` (or `RESUME_LOCAL_ROOT`). That filesystem is ephemeral in Azure Container Apps and is not safe as production resume storage across restarts, revisions, or replicas. Configure the existing private Azure Blob backend before production: set `RESUME_STORAGE_BACKEND=azure`, `AZURE_STORAGE_CONNECTION_STRING`, and `AZURE_RESUME_CONTAINER` to a private container. The application returns downloads only through its authenticated, ownership-checked API; it does not expose blob URLs. For local Compose, the `resume_data` volume preserves files while containers are recreated.
+
+This repository is prepared for deployment but is not deployed. GitHub Actions, Azure resources, managed identities/secret references, database provisioning, migration release procedure, custom domains, and live frontend-to-backend browser verification remain later deployment steps.
 
 ## API
 
@@ -181,3 +211,60 @@ Uploading never edits the candidate profile. After reviewing the suggestions, th
 CVs are stored outside the database in private storage. API responses do not include storage paths or URLs. Downloading goes through the authenticated endpoint, which checks ownership and responds with a private, no-store attachment. Deletion removes both the database row and stored file. Local storage defaults to `backend_django/private_media`; set `RESUME_LOCAL_ROOT` to choose another directory. The Azure-compatible Django storage backend is selected with `RESUME_STORAGE_BACKEND=azure`, `AZURE_STORAGE_CONNECTION_STRING`, and `AZURE_RESUME_CONTAINER`; Azure credentials are not needed for local use. The Azure container should be configured as private.
 
 Install the newly required `pypdf`, `python-docx`, and `django-storages[azure]` dependencies from `requirements.txt`. Apply migrations with `python manage.py migrate` before using the resume endpoints. Migration files are generated in source control; creating or applying migrations does not happen automatically at server startup.
+
+## AI-generated tailored resumes
+
+`POST /api/resumes/generate/` creates a separate tailored version from an owned, successfully parsed source CV. Generation is synchronous and uses the existing server-side `AIService` routing; clients cannot select Ollama or Groq. Users routed to an external provider must include `external_ai_consent: true`, because resume data is sent for processing. Accounts routed to local Ollama do not need external-provider consent. Provider configuration, timeouts, and failures use the existing AI settings; no provider fallback occurs.
+
+`target_job_id` refers to an owned saved application (`JobApplication.id`), the existing persisted job snapshot. There is no global database job catalogue; discovered postings can be used by passing their title and pasted `job_description`. A target position is required unless an owned saved application supplies its title. A provided description takes precedence over the saved application's description.
+
+Example position-based request:
+
+```json
+{
+  "source_resume_id": 12,
+  "target_position": "Python Backend Developer",
+  "additional_instructions": "Emphasize API and reliability work.",
+  "external_ai_consent": true
+}
+```
+
+Example vacancy-based request:
+
+```json
+{
+  "source_resume_id": 12,
+  "target_job_id": 45,
+  "target_position": "Backend Developer",
+  "job_description": "Build Python APIs. Kubernetes experience is required.",
+  "external_ai_consent": true
+}
+```
+
+Successful creation returns HTTP 201 with `id`, `source_resume_id`, `target_job_id`, target fields, structured `content`, `changes_summary`, `warnings`, `created_at`, and `updated_at`. `content` contains `personal_information`, `professional_title`, `professional_summary`, `technical_skills`, `work_experience`, `projects`, `education`, `certifications`, and `languages`. Work/education/project sections use structured fields and may be empty. Personal details and work/education identities/dates are copied from the source data. Unsupported generated skills, certifications, languages, project names, and numeric claims are filtered; missing vacancy requirements are reported in `warnings`. The API also warns users to review generated wording because semantic accuracy cannot be fully verified automatically.
+
+Example response (abbreviated):
+
+```json
+{
+  "id": 78,
+  "source_resume_id": 12,
+  "target_job_id": null,
+  "target_position": "Python Backend Developer",
+  "content": {
+    "personal_information": {"full_name": "Alex Example", "email": "alex@example.com", "phone": "", "location": "Kyiv"},
+    "professional_title": "Python Backend Developer",
+    "professional_summary": "Backend engineer with Python API experience.",
+    "technical_skills": ["Python", "Django"],
+    "work_experience": [], "projects": [], "education": [], "certifications": [], "languages": []
+  },
+  "changes_summary": "Focused the summary and reordered existing skills.",
+  "warnings": ["Review the generated wording before using it; the original resume remains unchanged."],
+  "created_at": "2026-11-26T12:00:00Z",
+  "updated_at": "2026-11-26T12:00:00Z"
+}
+```
+
+`GET /api/resumes/generated/` lists only the authenticated user's generated resumes. `GET /api/resumes/generated/{id}/` retrieves a version; `PATCH` edits `content`, `target_position`, `job_description`, or `additional_instructions`; `DELETE` removes that generated version only. Source resume text and uploaded file are not changed. Deleting the source resume cascades to its generated versions. Deleting a saved target application sets the reference to null but preserves the generated version.
+
+Invalid or incomplete model output is retried once, then returns HTTP 502 without saving. Provider errors return their normalized provider status and no record is saved. Apply the included `apps/resumes/migrations/0003_generatedresume.py` migration with the normal release migration step before enabling these routes. PDF/DOCX rendering and asynchronous/background generation are not included in this first version.

@@ -206,3 +206,159 @@ class ApplicationApiTests(TestCase):
         history = self.client.get(f"{self.url}{application['id']}/history/")
         self.assertEqual(history.status_code, 200)
         self.assertEqual([item["new_status"] for item in history.data], ["saved", "interview"])
+
+
+class ApplicationAutomationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("automation@example.com", "SafePassword!902")
+        self.client = APIClient()
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.user)}")
+        self.url = "/api/applications/"
+
+    def payload(self, **overrides):
+        data = {
+            "source": "arbeitnow",
+            "source_id": "auto-job-1",
+            "title": "Senior Python Developer",
+            "company": "AutoHire Ltd",
+            "location": "Remote",
+            "url": "https://jobs.example.test/auto-1",
+            "description": "We are looking for a Python developer with Django and React experience.",
+            "employment_type": "full_time",
+            "salary_text": "EUR 70k",
+            "published_at": "2026-10-20T10:00:00Z",
+        }
+        data.update(overrides)
+        return data
+
+    def create(self, **overrides):
+        return self.client.post(self.url, self.payload(**overrides), format="json")
+
+    def test_automation_start_prepares_application(self):
+        response = self.create()
+        self.assertEqual(response.status_code, 201)
+        app_id = response.data["id"]
+
+        start_response = self.client.post(
+            f"{self.url}{app_id}/automation/start/",
+            {"external_ai_consent": False},
+            format="json",
+        )
+        self.assertEqual(start_response.status_code, 200)
+        self.assertEqual(start_response.data["status"], "prepared")
+        self.assertEqual(start_response.data["package"]["job_info"]["title"], "Senior Python Developer")
+
+    def test_automation_start_creates_application_answers(self):
+        response = self.create()
+        self.assertEqual(response.status_code, 201)
+        app_id = response.data["id"]
+
+        self.client.post(
+            f"{self.url}{app_id}/automation/start/",
+            {"external_ai_consent": False},
+            format="json",
+        )
+
+        answers_response = self.client.get(f"{self.url}{app_id}/automation/answers/")
+        self.assertEqual(answers_response.status_code, 200)
+        self.assertGreaterEqual(len(answers_response.data), 1)
+        email_answer = next(
+            (a for a in answers_response.data if a["field_name"] == "email"), None
+        )
+        self.assertIsNotNone(email_answer)
+        self.assertEqual(email_answer["answer"], "automation@example.com")
+
+    def test_automation_review_get(self):
+        response = self.create()
+        app_id = response.data["id"]
+        self.client.post(
+            f"{self.url}{app_id}/automation/start/",
+            {"external_ai_consent": False},
+            format="json",
+        )
+
+        review_response = self.client.get(f"{self.url}{app_id}/automation/review/")
+        self.assertEqual(review_response.status_code, 200)
+        self.assertEqual(review_response.data["title"], "Senior Python Developer")
+        self.assertEqual(review_response.data["company"], "AutoHire Ltd")
+
+    def test_automation_confirm_without_authorization_returns_403(self):
+        response = self.create()
+        app_id = response.data["id"]
+        self.client.post(
+            f"{self.url}{app_id}/automation/start/",
+            {"external_ai_consent": False},
+            format="json",
+        )
+
+        confirm_response = self.client.post(
+            f"{self.url}{app_id}/automation/confirm/",
+            {"authorized": False},
+            format="json",
+        )
+        self.assertEqual(confirm_response.status_code, 403)
+
+    def test_automation_confirm_with_authorization_submits(self):
+        response = self.create()
+        app_id = response.data["id"]
+        self.client.post(
+            f"{self.url}{app_id}/automation/start/",
+            {"external_ai_consent": False},
+            format="json",
+        )
+
+        confirm_response = self.client.post(
+            f"{self.url}{app_id}/automation/confirm/",
+            {"authorized": True},
+            format="json",
+        )
+        self.assertEqual(confirm_response.status_code, 200)
+        self.assertEqual(confirm_response.data["status"], "submitted")
+
+        app = JobApplication.objects.get(pk=app_id)
+        self.assertEqual(app.status, JobApplication.Status.APPLIED)
+        self.assertEqual(app.automation_status, JobApplication.AutomationStatus.SUBMITTED)
+
+    def test_automation_status_endpoint(self):
+        response = self.create()
+        app_id = response.data["id"]
+
+        status_response = self.client.get(f"{self.url}{app_id}/automation/status/")
+        self.assertEqual(status_response.status_code, 200)
+        self.assertEqual(status_response.data["application_id"], app_id)
+
+    def test_automation_routes_are_user_scoped(self):
+        response = self.create()
+        app_id = response.data["id"]
+
+        other_user = User.objects.create_user("other-auto@example.com", "SafePassword!902")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(other_user)}")
+
+        self.assertEqual(
+            self.client.post(f"{self.url}{app_id}/automation/start/", {}, format="json").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f"{self.url}{app_id}/automation/status/").status_code,
+            404,
+        )
+
+    def test_idempotency_prevents_duplicate_start(self):
+        response = self.create()
+        app_id = response.data["id"]
+
+        first_start = self.client.post(
+            f"{self.url}{app_id}/automation/start/",
+            {"external_ai_consent": False},
+            format="json",
+        )
+        self.assertEqual(first_start.status_code, 200)
+
+        second_start = self.client.post(
+            f"{self.url}{app_id}/automation/start/",
+            {"external_ai_consent": False},
+            format="json",
+        )
+        self.assertEqual(second_start.status_code, 200)
+        self.assertEqual(second_start.data["application_id"], app_id)
+        self.assertEqual(JobApplication.objects.filter(user=self.user).count(), 1)
